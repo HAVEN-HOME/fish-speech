@@ -11,13 +11,15 @@ services:
       - ./references:/app/references
     environment:
       COMPILE: ${COMPILE:-0}
-    # GPU (remove this block if CPU-only):
+      NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    # GPU – pin to RTX 3090 via NVIDIA_VISIBLE_DEVICES in .env
     deploy:
       resources:
         reservations:
           devices:
             - driver: nvidia
-              count: all
+              device_ids: ["${NVIDIA_VISIBLE_DEVICES:-0}"]
               capabilities: [gpu]
     tty: true
     stdin_open: true
