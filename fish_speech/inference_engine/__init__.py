@@ -20,6 +20,11 @@ from fish_speech.utils.schema import ServeTTSRequest
 
 
 class TTSInferenceEngine(ReferenceLoader, VQManager):
+    # Streaming DAC decode defaults (chunk_size=4, overlap=6)
+    # chunk_size: slow AR steps per code chunk yielded by the LLM
+    # overlap: code frames from previous chunk prepended as DAC context
+    DEFAULT_CHUNK_SIZE = 4
+    DEFAULT_OVERLAP = 6
 
     def __init__(
         self,
@@ -27,6 +32,8 @@ class TTSInferenceEngine(ReferenceLoader, VQManager):
         decoder_model: DAC,
         precision: torch.dtype,
         compile: bool,
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+        overlap: int = DEFAULT_OVERLAP,
     ) -> None:
 
         super().__init__()
@@ -35,6 +42,8 @@ class TTSInferenceEngine(ReferenceLoader, VQManager):
         self.decoder_model = decoder_model
         self.precision = precision
         self.compile = compile
+        self.chunk_size = chunk_size
+        self.overlap = overlap
 
     @torch.inference_mode()
     def inference(self, req: ServeTTSRequest) -> Generator[InferenceResult, None, None]:
@@ -82,6 +91,7 @@ class TTSInferenceEngine(ReferenceLoader, VQManager):
             )
 
         segments = []
+        prev_codes = None  # Rolling context for overlap-add DAC decode
 
         while True:
             # Get the response from the LLAMA model
@@ -106,9 +116,13 @@ class TTSInferenceEngine(ReferenceLoader, VQManager):
 
             result: GenerateResponse = wrapped_result.response
             if result.action != "next":
-                segment = self.get_audio_segment(result)
+                if req.streaming and self.overlap > 0:
+                    segment = self.decode_with_overlap(result.codes, prev_codes)
+                    prev_codes = result.codes
+                else:
+                    segment = self.get_audio_segment(result)
 
-                if req.streaming:  # Used only by the API server
+                if req.streaming:
                     yield InferenceResult(
                         code="segment",
                         audio=(sample_rate, segment),
@@ -161,6 +175,8 @@ class TTSInferenceEngine(ReferenceLoader, VQManager):
             chunk_length=req.chunk_length,
             prompt_tokens=prompt_tokens,
             prompt_text=prompt_texts,
+            streaming=req.streaming,
+            chunk_size=self.chunk_size,
         )
 
         # Create a queue to get the response
@@ -190,3 +206,33 @@ class TTSInferenceEngine(ReferenceLoader, VQManager):
 
         # Convert the audio to numpy
         return segment.float().cpu().numpy()
+
+    def decode_with_overlap(
+        self,
+        codes: torch.Tensor,
+        prev_codes: torch.Tensor | None,
+    ) -> np.ndarray:
+        """Decode VQ codes with overlap-add context to avoid boundary artifacts.
+
+        Prepends up to `self.overlap` frames from the previous chunk before
+        DAC decode, then trims the overlap region from the output audio.
+        """
+        if prev_codes is not None and self.overlap > 0:
+            ctx = prev_codes[:, -min(self.overlap, prev_codes.size(1)) :]
+            ctx_frames = ctx.size(1)
+            full_codes = torch.cat([ctx, codes], dim=1)
+        else:
+            ctx_frames = 0
+            full_codes = codes
+
+        with autocast_exclude_mps(
+            device_type=self.decoder_model.device.type, dtype=self.precision
+        ):
+            audio = self.decode_vq_tokens(codes=full_codes)
+
+        if ctx_frames > 0:
+            samples_per_frame = audio.numel() // full_codes.size(1)
+            trim = ctx_frames * samples_per_frame
+            audio = audio[trim:]
+
+        return audio.float().cpu().numpy()

@@ -54,7 +54,7 @@ MAX_NUM_SAMPLES = int(os.getenv("NUM_SAMPLES", 1))
 routes = Routes()
 
 
-@routes.http("/v1/health")
+@routes.http("/api/v1/haven/tts/health")
 class Health(HttpView):
     @classmethod
     async def get(cls):
@@ -65,7 +65,7 @@ class Health(HttpView):
         return JSONResponse({"status": "ok"})
 
 
-@routes.http.post("/v1/vqgan/encode")
+@routes.http.post("/api/v1/haven/tts/vqgan/encode")
 async def vqgan_encode(req: Annotated[ServeVQGANEncodeRequest, Body(exclusive=True)]):
     """
     Encode audio using VQGAN model.
@@ -94,7 +94,7 @@ async def vqgan_encode(req: Annotated[ServeVQGANEncodeRequest, Body(exclusive=Tr
         )
 
 
-@routes.http.post("/v1/vqgan/decode")
+@routes.http.post("/api/v1/haven/tts/vqgan/decode")
 async def vqgan_decode(req: Annotated[ServeVQGANDecodeRequest, Body(exclusive=True)]):
     """
     Decode tokens to audio using VQGAN model.
@@ -125,7 +125,7 @@ async def vqgan_decode(req: Annotated[ServeVQGANDecodeRequest, Body(exclusive=Tr
         )
 
 
-@routes.http.post("/v1/tts")
+@routes.http.post("/api/v1/haven/tts/synthesize")
 async def tts(req: Annotated[ServeTTSRequest, Body(exclusive=True)]):
     """
     Generate speech from text using TTS model.
@@ -187,7 +187,7 @@ async def tts(req: Annotated[ServeTTSRequest, Body(exclusive=True)]):
         )
 
 
-@routes.http.post("/v1/references/add")
+@routes.http.post("/api/v1/haven/tts/references/add")
 async def add_reference(
     id: str = Body(...), audio: UploadFile = Body(...), text: str = Body(...)
 ):
@@ -268,7 +268,7 @@ async def add_reference(
                 )
 
 
-@routes.http.get("/v1/references/list")
+@routes.http.get("/api/v1/haven/tts/references/list")
 async def list_references():
     """
     Get a list of all available reference voice IDs.
@@ -297,7 +297,7 @@ async def list_references():
         return format_response(response, status_code=500)
 
 
-@routes.http.delete("/v1/references/delete")
+@routes.http.delete("/api/v1/haven/tts/references/delete")
 async def delete_reference(reference_id: str = Body(...)):
     """
     Delete a reference voice by ID.
@@ -359,7 +359,7 @@ async def delete_reference(reference_id: str = Body(...)):
         return format_response(response, status_code=500)
 
 
-@routes.http.post("/v1/references/update")
+@routes.http.post("/api/v1/haven/tts/references/update")
 async def update_reference(
     old_reference_id: str = Body(...), new_reference_id: str = Body(...)
 ):

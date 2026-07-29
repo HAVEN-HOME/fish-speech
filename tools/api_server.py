@@ -1,3 +1,4 @@
+import os
 import re
 from threading import Lock
 
@@ -29,6 +30,7 @@ from tools.server.views import routes
 class API(ExceptionHandler):
     def __init__(self):
         self.args = parse_args()
+        self._registry_agent = None
 
         def api_auth(endpoint):
             async def verify(token: Annotated[str, Depends(bearer_auth)]):
@@ -77,6 +79,7 @@ class API(ExceptionHandler):
 
         # Associate the app with the model manager
         self.app.on_startup(self.initialize_app)
+        self.app.on_shutdown(self.shutdown_app)
 
     async def initialize_app(self, app: Kui):
         # Make the ModelManager available to the views
@@ -91,6 +94,50 @@ class API(ExceptionHandler):
         )
 
         logger.info(f"Startup done, listening server at http://{self.args.listen}")
+
+        # Register with the Haven AI service registry.
+        # Deferred to a background task so it runs after uvicorn has bound the
+        # port — avoids marking offline if the port is still held by a dying
+        # previous instance.
+        import asyncio
+
+        asyncio.create_task(self._register_with_registry())
+
+    async def _register_with_registry(self) -> None:
+        """Register after a short delay (gives uvicorn time to bind)."""
+        import asyncio
+
+        await asyncio.sleep(2)
+        registry_url = os.environ.get("HAVEN_REGISTRY_URL", "http://localhost:8092")
+        try:
+            from haven_registry_client import RegistryAgent, ServiceDescriptor
+
+            self._registry_agent = await RegistryAgent.create(
+                name="haven-ai-tts-fish",
+                address=self.args.listen,
+                protocol="http",
+                services=[
+                    ServiceDescriptor(
+                        name="tts",
+                        path="/api/v1/haven/tts",
+                        description="Text-to-speech via Fish Speech",
+                    ),
+                ],
+                registry_url=registry_url,
+                version="1.5.0",
+                metadata={"device": self.args.device},
+            )
+            logger.info(
+                f"Registered with service registry: uuid={self._registry_agent.uuid}"
+            )
+        except Exception as e:
+            logger.warning(f"Failed to register with service registry: {e}")
+
+    async def shutdown_app(self, app: Kui):
+        if self._registry_agent is not None:
+            await self._registry_agent.shutdown()
+            self._registry_agent = None
+            logger.info("Shut down registry agent")
 
 
 # Each worker process created by Uvicorn has its own memory space,

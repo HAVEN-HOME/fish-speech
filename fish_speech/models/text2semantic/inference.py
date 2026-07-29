@@ -230,6 +230,80 @@ def decode_n_tokens(
     return previous_tokens[:, : i + 1]
 
 
+def decode_n_tokens_streaming(
+    model: DualARTransformer,
+    cur_token: torch.Tensor,
+    input_pos: torch.Tensor,
+    num_new_tokens: int,
+    temperature: torch.Tensor,
+    top_p: torch.Tensor,
+    repetition_penalty: torch.Tensor,
+    audio_masks: torch.Tensor,
+    audio_parts: torch.Tensor,
+    decode_one_token=decode_one_token_ar,
+    chunk_size: int = 4,
+    cancel_event: Optional[threading.Event] = None,
+):
+    """Streaming version of decode_n_tokens.
+
+    Yields code chunks of shape [num_codebooks + 1, chunk_len] as they are
+    generated. The EOS token is excluded from yielded chunks.
+    """
+    previous_tokens = torch.zeros(
+        (model.config.num_codebooks + 1, model.config.max_seq_len),
+        dtype=torch.int,
+        device=cur_token.device,
+    )
+
+    chunk_start = 0
+
+    for i in range(num_new_tokens):
+        if cancel_event is not None and cancel_event.is_set():
+            if i > chunk_start:
+                yield previous_tokens[:, chunk_start:i].clone()
+            return
+
+        win_size = 16
+        if i < win_size:
+            window = previous_tokens[:, :win_size]
+        else:
+            window = previous_tokens[:, i - win_size : i]
+
+        with sdpa_kernel(SDPBackend.MATH):
+            next_token = decode_one_token(
+                model=model,
+                x=cur_token,
+                input_pos=input_pos,
+                previous_tokens=window,
+                temperature=temperature,
+                top_p=top_p,
+                repetition_penalty=repetition_penalty,
+                audio_masks=audio_masks,
+                audio_parts=audio_parts,
+            ).clone()
+
+        input_pos += 1
+        cur_token = next_token.view(1, model.config.num_codebooks + 1, -1)
+        previous_tokens[:, i : i + 1] = next_token.view(
+            model.config.num_codebooks + 1, -1
+        )
+
+        if cur_token[0, 0, -1] == model.tokenizer.get_token_id(IM_END_TOKEN):
+            if i > chunk_start:
+                yield previous_tokens[:, chunk_start:i].clone()
+            break
+
+        if (i - chunk_start + 1) >= chunk_size:
+            yield previous_tokens[:, chunk_start : i + 1].clone()
+            chunk_start = i + 1
+    else:
+        # Loop completed without EOS — yield remaining tokens
+        if num_new_tokens > chunk_start:
+            yield previous_tokens[:, chunk_start:num_new_tokens].clone()
+
+    del cur_token
+
+
 @torch.no_grad()
 @torch.inference_mode()
 def generate(
@@ -350,6 +424,127 @@ def generate(
     return seq
 
 
+@torch.no_grad()
+@torch.inference_mode()
+def generate_streaming(
+    *,
+    model: DualARTransformer,
+    prompt: torch.Tensor,
+    max_new_tokens: int,
+    audio_masks: torch.Tensor,
+    audio_parts: torch.Tensor,
+    decode_one_token=decode_one_token_ar,
+    chunk_size: int = 4,
+    cancel_event: Optional[threading.Event] = None,
+    **sampling_kwargs,
+):
+    """Streaming version of generate().
+
+    Yields code chunks of shape [num_codebooks, chunk_len]. Each chunk can
+    be independently decoded by the DAC decoder.
+    """
+    T = prompt.size(1)
+    prompt = prompt[None]
+
+    if T >= model.config.max_seq_len:
+        raise ValueError(
+            f"Input sequence length {T} exceeds max_seq_len {model.config.max_seq_len}"
+        )
+
+    if max_new_tokens:
+        if T + max_new_tokens > model.config.max_seq_len:
+            max_new_tokens = model.config.max_seq_len - T
+    else:
+        max_new_tokens = model.config.max_seq_len - T
+
+    device, dtype = prompt.device, prompt.dtype
+    codebook_dim = 1 + model.config.num_codebooks
+
+    if not hasattr(model, "_cache_setup_done") or not model._cache_setup_done:
+        with torch.device(device):
+            model.setup_caches(
+                max_batch_size=1,
+                max_seq_len=model.config.max_seq_len,
+                dtype=next(model.parameters()).dtype,
+            )
+        model._cache_setup_done = True
+
+    # Use pre-created fixed parameter tensors
+    temperature = getattr(
+        model, "fixed_temperature", torch.tensor(0.8, device=device, dtype=torch.float)
+    )
+    top_p = getattr(
+        model, "fixed_top_p", torch.tensor(0.8, device=device, dtype=torch.float)
+    )
+    repetition_penalty = getattr(
+        model,
+        "fixed_repetition_penalty",
+        torch.tensor(1.1, device=device, dtype=torch.float),
+    )
+
+    temp_val = sampling_kwargs.get("temperature", 0.7)
+    top_p_val = sampling_kwargs.get("top_p", 0.7)
+    rep_val = sampling_kwargs.get("repetition_penalty", 1.5)
+
+    if abs(temperature.item() - temp_val) > 1e-6:
+        temperature.fill_(temp_val)
+    if abs(top_p.item() - top_p_val) > 1e-6:
+        top_p.fill_(top_p_val)
+    if abs(repetition_penalty.item() - rep_val) > 1e-6:
+        repetition_penalty.fill_(rep_val)
+
+    input_pos = torch.arange(0, T, device=device, dtype=torch.long)
+
+    # Prefill
+    first_token = decode_one_token_ar(
+        model,
+        prompt.view(1, codebook_dim, -1),
+        input_pos,
+        temperature,
+        top_p,
+        repetition_penalty,
+        audio_masks,
+        audio_parts,
+    )
+
+    # Check for immediate EOS
+    first_flat = first_token.view(codebook_dim, -1)
+    if first_flat[0, -1] == model.tokenizer.get_token_id(IM_END_TOKEN):
+        del first_token, prompt
+        return
+
+    first_codes = first_flat[1:].clone()  # [num_codebooks, 1]
+
+    input_pos = torch.tensor([T], device=device, dtype=torch.int)
+
+    first_chunk = True
+    for chunk in decode_n_tokens_streaming(
+        model,
+        first_token.view(1, codebook_dim, -1),
+        input_pos,
+        max_new_tokens - 1,
+        temperature=temperature,
+        top_p=top_p,
+        repetition_penalty=repetition_penalty,
+        audio_masks=audio_masks,
+        audio_parts=audio_parts,
+        decode_one_token=decode_one_token,
+        chunk_size=chunk_size,
+        cancel_event=cancel_event,
+    ):
+        codes_chunk = chunk[1:]  # Strip semantic token row
+        if first_chunk:
+            codes_chunk = torch.cat([first_codes, codes_chunk], dim=1)
+            first_chunk = False
+        yield codes_chunk
+
+    # Edge case: immediate EOS after first token
+    if first_chunk:
+        yield first_codes
+
+    del first_token, prompt
+
+
 def init_model(checkpoint_path, device, precision, compile=False):
     model = DualARTransformer.from_pretrained(checkpoint_path, load_weights=True)
 
@@ -406,6 +601,9 @@ def generate_long(
     chunk_length: int = 512,
     prompt_text: Optional[Union[str, list[str]]] = None,
     prompt_tokens: Optional[Union[torch.Tensor, list[torch.Tensor]]] = None,
+    streaming: bool = False,
+    chunk_size: int = 4,
+    cancel_event: Optional[threading.Event] = None,
 ):
     assert 0 < top_p <= 1, "top_p must be in (0, 1]"
     assert 0 < repetition_penalty < 2, "repetition_penalty must be in (0, 2)"
@@ -417,9 +615,9 @@ def generate_long(
         prompt_tokens = [prompt_tokens]
 
     if use_prompt:
-        assert len(prompt_text) == len(
-            prompt_tokens
-        ), "Prompt text and tokens must have the same length"
+        assert len(prompt_text) == len(prompt_tokens), (
+            "Prompt text and tokens must have the same length"
+        )
 
     if prompt_tokens:
         prompt_tokens = [i.cpu() for i in prompt_tokens]
@@ -466,51 +664,92 @@ def generate_long(
 
         t0 = time.perf_counter()
 
-        y = generate(
-            model=model,
-            prompt=encoded,
-            max_new_tokens=max_new_tokens,
-            audio_masks=audio_masks,
-            audio_parts=audio_parts,
-            decode_one_token=decode_one_token,
-            temperature=temperature,
-            top_p=top_p,
-            repetition_penalty=repetition_penalty,
-        )
+        if streaming:
+            tokens_generated = 0
+            for codes_chunk in generate_streaming(
+                model=model,
+                prompt=encoded,
+                max_new_tokens=max_new_tokens,
+                audio_masks=audio_masks,
+                audio_parts=audio_parts,
+                decode_one_token=decode_one_token,
+                chunk_size=chunk_size,
+                cancel_event=cancel_event,
+                temperature=temperature,
+                top_p=top_p,
+                repetition_penalty=repetition_penalty,
+            ):
+                tokens_generated += codes_chunk.size(1)
+                assert (codes_chunk >= 0).all(), f"Negative code found"
+                yield GenerateResponse(action="sample", codes=codes_chunk, text=text)
 
-        if sample_idx == 0 and seg_idx == 0 and compile:
-            logger.info(f"Compilation time: {time.perf_counter() - t0:.2f} seconds")
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
 
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+            t = time.perf_counter() - t0
+            if tokens_generated > 0:
+                tokens_sec = tokens_generated / t
+                logger.info(
+                    f"Generated {tokens_generated} tokens in {t:.02f} seconds, "
+                    f"{tokens_sec:.02f} tokens/sec"
+                )
+                logger.info(
+                    f"Bandwidth achieved: {model_size * tokens_sec / 1e9:.02f} GB/s"
+                )
 
-        t = time.perf_counter() - t0
-
-        tokens_generated = y.size(1) - prompt_length
-        tokens_sec = tokens_generated / t
-        logger.info(
-            f"Generated {tokens_generated} tokens in {t:.02f} seconds, {tokens_sec:.02f} tokens/sec"
-        )
-        logger.info(f"Bandwidth achieved: {model_size * tokens_sec / 1e9:.02f} GB/s")
-
-        if torch.cuda.is_available():
-            logger.info(
-                f"GPU Memory used: {torch.cuda.max_memory_reserved() / 1e9:.02f} GB"
+            if torch.cuda.is_available():
+                logger.info(
+                    f"GPU Memory used: {torch.cuda.max_memory_reserved() / 1e9:.02f} GB"
+                )
+        else:
+            y = generate(
+                model=model,
+                prompt=encoded,
+                max_new_tokens=max_new_tokens,
+                audio_masks=audio_masks,
+                audio_parts=audio_parts,
+                decode_one_token=decode_one_token,
+                temperature=temperature,
+                top_p=top_p,
+                repetition_penalty=repetition_penalty,
             )
 
-        # Put the generated tokens
-        codes = y[1:, prompt_length:-1].clone()
-        assert (codes >= 0).all(), f"Negative code found"
+            if sample_idx == 0 and seg_idx == 0 and compile:
+                logger.info(f"Compilation time: {time.perf_counter() - t0:.2f} seconds")
 
-        decoded = y[:, prompt_length:].clone()
-        global_encoded.append(decoded.cpu())
-        assert (codes >= 0).all(), f"Negative code found: {codes}"
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
 
-        yield GenerateResponse(action="sample", codes=codes, text=text)
-        seg_idx += 1
+            t = time.perf_counter() - t0
 
-        # Force GPU memory cleanup
-        del y, decoded, codes
+            tokens_generated = y.size(1) - prompt_length
+            tokens_sec = tokens_generated / t
+            logger.info(
+                f"Generated {tokens_generated} tokens in {t:.02f} seconds, "
+                f"{tokens_sec:.02f} tokens/sec"
+            )
+            logger.info(
+                f"Bandwidth achieved: {model_size * tokens_sec / 1e9:.02f} GB/s"
+            )
+
+            if torch.cuda.is_available():
+                logger.info(
+                    f"GPU Memory used: {torch.cuda.max_memory_reserved() / 1e9:.02f} GB"
+                )
+
+            # Put the generated tokens
+            codes = y[1:, prompt_length:-1].clone()
+            assert (codes >= 0).all(), f"Negative code found"
+
+            decoded = y[:, prompt_length:].clone()
+            global_encoded.append(decoded.cpu())
+            assert (codes >= 0).all(), f"Negative code found: {codes}"
+
+            yield GenerateResponse(action="sample", codes=codes, text=text)
+            seg_idx += 1
+
+            # Force GPU memory cleanup
+            del y, decoded, codes
 
         yield GenerateResponse(action="next")
 

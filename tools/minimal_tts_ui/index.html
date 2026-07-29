@@ -1,0 +1,425 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Fish Speech Minimal TTS UI</title>
+  <style>
+    :root {
+      --bg: #f4f5f7;
+      --card: #ffffff;
+      --text: #111827;
+      --muted: #6b7280;
+      --border: #d1d5db;
+      --primary: #0f766e;
+      --primary-2: #115e59;
+      --danger: #b91c1c;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: "Segoe UI", Tahoma, Geneva, Verdana, sans-serif;
+      color: var(--text);
+      background: linear-gradient(180deg, #eef2ff 0%, var(--bg) 30%, var(--bg) 100%);
+      min-height: 100vh;
+      padding: 24px 12px;
+    }
+
+    .wrap {
+      max-width: 760px;
+      margin: 0 auto;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      box-shadow: 0 8px 22px rgba(17, 24, 39, 0.08);
+    }
+
+    h1 {
+      margin: 0 0 12px;
+      font-size: 1.25rem;
+    }
+
+    .hint {
+      margin: 0 0 16px;
+      color: var(--muted);
+      font-size: 0.95rem;
+    }
+
+    label {
+      display: block;
+      font-weight: 600;
+      margin-top: 10px;
+      margin-bottom: 6px;
+    }
+
+    input,
+    textarea {
+      width: 100%;
+      padding: 10px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font: inherit;
+      background: #fff;
+    }
+
+    textarea {
+      min-height: 130px;
+      resize: vertical;
+    }
+
+    .row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+
+    @media (max-width: 640px) {
+      .row {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .actions {
+      display: flex;
+      gap: 10px;
+      margin-top: 14px;
+      flex-wrap: wrap;
+    }
+
+    button {
+      border: 0;
+      border-radius: 8px;
+      padding: 10px 14px;
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .btn-primary {
+      background: var(--primary);
+      color: #fff;
+    }
+
+    .btn-primary:hover {
+      background: var(--primary-2);
+    }
+
+    .btn-secondary {
+      background: #e5e7eb;
+      color: #111827;
+    }
+
+    .status {
+      margin-top: 12px;
+      font-size: 0.95rem;
+      color: var(--muted);
+      min-height: 1.25rem;
+      white-space: pre-wrap;
+    }
+
+    .status.error {
+      color: var(--danger);
+    }
+
+    audio {
+      width: 100%;
+      margin-top: 14px;
+    }
+
+    .download {
+      margin-top: 8px;
+      display: inline-block;
+      color: var(--primary-2);
+      text-decoration: none;
+      font-weight: 600;
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <h1>Minimal TTS Tester</h1>
+    <p class="hint">
+      Sends a JSON request to the Fish Speech API and plays the returned WAV.
+    </p>
+
+    <label for="apiUrl">API URL</label>
+    <input id="apiUrl" value="http://127.0.0.1:8080/api/v1/haven/tts/synthesize" />
+
+    <label for="apiKey">API Key (optional)</label>
+    <input id="apiKey" placeholder="Only needed if server was started with --api-key" />
+
+    <label for="text">Text</label>
+    <textarea id="text" placeholder="Enter text to synthesize">Hello from Fish Speech.</textarea>
+
+    <div class="row">
+      <div>
+        <label for="referenceId">Reference ID (optional)</label>
+        <input id="referenceId" placeholder="example-voice-id" />
+      </div>
+      <div>
+        <label for="seed">Seed (optional)</label>
+        <input id="seed" type="number" placeholder="Leave empty for random" />
+      </div>
+    </div>
+
+    <div class="actions">
+      <button id="synthesize" class="btn-primary">Synthesize</button>
+      <button id="stream" class="btn-primary">Stream (Low Latency)</button>
+      <button id="ping" class="btn-secondary">Check Health</button>
+    </div>
+
+    <div id="status" class="status"></div>
+    <audio id="player" controls></audio>
+    <a id="download" class="download" hidden>Download audio.wav</a>
+  </main>
+
+  <script>
+    const apiUrlEl = document.getElementById("apiUrl");
+    const apiKeyEl = document.getElementById("apiKey");
+    const textEl = document.getElementById("text");
+    const referenceIdEl = document.getElementById("referenceId");
+    const seedEl = document.getElementById("seed");
+    const statusEl = document.getElementById("status");
+    const playerEl = document.getElementById("player");
+    const downloadEl = document.getElementById("download");
+    const synthesizeBtn = document.getElementById("synthesize");
+    const streamBtn = document.getElementById("stream");
+    const pingBtn = document.getElementById("ping");
+
+    let currentAudioUrl = null;
+
+    function setStatus(message, isError = false) {
+      statusEl.textContent = message;
+      statusEl.classList.toggle("error", isError);
+    }
+
+    function resetAudio() {
+      playerEl.pause();
+      if (currentAudioUrl) {
+        URL.revokeObjectURL(currentAudioUrl);
+        currentAudioUrl = null;
+      }
+      playerEl.removeAttribute("src");
+      downloadEl.hidden = true;
+      downloadEl.removeAttribute("href");
+      playerEl.load();
+    }
+
+    async function checkHealth() {
+      const baseUrl = apiUrlEl.value.trim().replace(
+        /\/api\/v1\/haven\/tts\/synthesize\/?$/,
+        "",
+      );
+      if (!baseUrl) {
+        setStatus("API URL is empty.", true);
+        return;
+      }
+
+      setStatus("Checking /api/v1/haven/tts/health...");
+      try {
+        const response = await fetch(`${baseUrl}/api/v1/haven/tts/health`, { method: "GET" });
+        if (!response.ok) {
+          setStatus(`Health check failed: HTTP ${response.status}`, true);
+          return;
+        }
+        const data = await response.json();
+        setStatus(`Health check OK: ${JSON.stringify(data)}`);
+      } catch (error) {
+        setStatus(`Health check failed: ${String(error)}`, true);
+      }
+    }
+
+    async function synthesize() {
+      const apiUrl = apiUrlEl.value.trim();
+      const text = textEl.value.trim();
+      const referenceId = referenceIdEl.value.trim();
+      const seedRaw = seedEl.value.trim();
+
+      if (!apiUrl) {
+        setStatus("API URL is empty.", true);
+        return;
+      }
+      if (!text) {
+        setStatus("Text is empty.", true);
+        return;
+      }
+
+      resetAudio();
+      synthesizeBtn.disabled = true;
+      streamBtn.disabled = true;
+      setStatus("Generating audio...");
+
+      const payload = {
+        text,
+        format: "wav",
+        chunk_length: 150,
+        max_new_tokens: 1024,
+        top_p: 0.8,
+        repetition_penalty: 1.1,
+        temperature: 0.8,
+        normalize: true,
+        use_memory_cache: "on",
+        streaming: false
+      };
+
+      if (referenceId) payload.reference_id = referenceId;
+      if (seedRaw) payload.seed = Number(seedRaw);
+
+      const headers = { "content-type": "application/json" };
+      if (apiKeyEl.value.trim()) {
+        headers.authorization = `Bearer ${apiKeyEl.value.trim()}`;
+      }
+
+      const startedAt = performance.now();
+      try {
+        const response = await fetch(apiUrl, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(payload)
+        });
+
+        if (!response.ok) {
+          let details = "";
+          const type = response.headers.get("content-type") || "";
+          if (type.includes("application/json")) {
+            details = JSON.stringify(await response.json());
+          } else {
+            details = await response.text();
+          }
+          setStatus(`Synthesis failed: HTTP ${response.status}\n${details}`, true);
+          return;
+        }
+
+        const contentType = response.headers.get("content-type") || "audio/wav";
+        const reader = response.body ? response.body.getReader() : null;
+        const chunks = [];
+        let ttfbMs = 0;
+
+        if (reader) {
+          const first = await reader.read();
+          ttfbMs = Math.round(performance.now() - startedAt);
+          if (!first.done && first.value) {
+            chunks.push(first.value);
+          }
+
+          while (true) {
+            const next = await reader.read();
+            if (next.done) break;
+            if (next.value) chunks.push(next.value);
+          }
+        }
+
+        const audioBlob = reader
+          ? new Blob(chunks, { type: contentType })
+          : await response.blob();
+        currentAudioUrl = URL.createObjectURL(audioBlob);
+        playerEl.src = currentAudioUrl;
+        downloadEl.href = currentAudioUrl;
+        downloadEl.download = "audio.wav";
+        downloadEl.hidden = false;
+
+        const elapsedMs = Math.round(performance.now() - startedAt);
+        if (ttfbMs > 0) {
+          setStatus(`TTFB ${ttfbMs} ms. Done in ${elapsedMs} ms. Audio size: ${(audioBlob.size / 1024).toFixed(1)} KB`);
+        } else {
+          setStatus(`Done in ${elapsedMs} ms. Audio size: ${(audioBlob.size / 1024).toFixed(1)} KB`);
+        }
+
+        try {
+          await playerEl.play();
+        } catch (_) {
+          // Ignore autoplay blocks; controls remain available.
+        }
+      } catch (error) {
+        setStatus(`Request failed: ${String(error)}`, true);
+      } finally {
+        synthesizeBtn.disabled = false;
+        streamBtn.disabled = false;
+      }
+    }
+
+    async function streamSynthesize() {
+      const text = textEl.value.trim();
+      if (!text) {
+        setStatus("Text is empty.", true);
+        return;
+      }
+
+      // Low-latency streaming requires the custom minimal_tts_ui/server.py proxy.
+      const params = new URLSearchParams({
+        text,
+        api_url: apiUrlEl.value.trim() || "http://127.0.0.1:8080/api/v1/haven/tts/synthesize",
+        chunk_length: "150",
+        max_new_tokens: "1024",
+        top_p: "0.8",
+        repetition_penalty: "1.1",
+        temperature: "0.8",
+        normalize: "true",
+        use_memory_cache: "on"
+      });
+
+      const referenceId = referenceIdEl.value.trim();
+      if (referenceId) params.set("reference_id", referenceId);
+
+      const seedRaw = seedEl.value.trim();
+      if (seedRaw) params.set("seed", seedRaw);
+
+      const apiKey = apiKeyEl.value.trim();
+      if (apiKey) params.set("api_key", apiKey);
+
+      const streamUrl = `/stream-tts?${params.toString()}`;
+      const startedAt = performance.now();
+      resetAudio();
+      synthesizeBtn.disabled = true;
+      streamBtn.disabled = true;
+      setStatus("Starting streamed playback...");
+
+      const onCanPlay = () => {
+        const elapsedMs = Math.round(performance.now() - startedAt);
+        setStatus(`Streaming playable/TTFB ${elapsedMs} ms.`);
+        playerEl.removeEventListener("canplay", onCanPlay);
+      };
+
+      const onError = async () => {
+        playerEl.removeEventListener("error", onError);
+        playerEl.removeEventListener("canplay", onCanPlay);
+
+        try {
+          const probe = await fetch(streamUrl);
+          if (!probe.ok) {
+            const body = await probe.text();
+            setStatus(`Stream failed: HTTP ${probe.status}\n${body}`, true);
+          } else {
+            setStatus("Stream failed in browser. Falling back to normal synthesize...", true);
+            await synthesize();
+          }
+        } catch (error) {
+          setStatus(`Stream failed: ${String(error)}`, true);
+        }
+      };
+
+      playerEl.addEventListener("canplay", onCanPlay);
+      playerEl.addEventListener("error", onError);
+      playerEl.src = streamUrl;
+
+      try {
+        await playerEl.play();
+      } catch (_) {
+        // Ignore autoplay blocking; user can press play manually.
+      } finally {
+        synthesizeBtn.disabled = false;
+        streamBtn.disabled = false;
+      }
+    }
+
+    synthesizeBtn.addEventListener("click", synthesize);
+    streamBtn.addEventListener("click", streamSynthesize);
+    pingBtn.addEventListener("click", checkHealth);
+  </script>
+</body>
+</html>
